@@ -23,6 +23,7 @@ var node_seen_until: Dictionary = {}
 var decoy_seen_until: Dictionary = {}
 var mine_seen_until: Dictionary = {}
 var extraction_seen_until := 0.0
+var passive_timer := 0.0
 var local_clock := 0.0
 var snapshot_clock := 0.0
 var zoom_value := 1.0
@@ -86,6 +87,7 @@ func clear() -> void:
 	obstacles.clear()
 	map_revision = -1
 	sonar_pulses.clear()
+	passive_timer = 0.0
 	sonar_cooldown_left = 0.0
 	wall_seen_until.clear()
 	group_seen_until.clear()
@@ -101,8 +103,8 @@ func clear() -> void:
 	queue_redraw()
 
 
-func trigger_sonar() -> bool:
-	if sonar_cooldown_left > 0.0:
+func trigger_sonar(passive: bool = false) -> bool:
+	if not passive and sonar_cooldown_left > 0.0:
 		return false
 	var player := get_local_player()
 	if player.is_empty() or player.get("downed", false) or player.get("waiting", false):
@@ -114,7 +116,13 @@ func trigger_sonar() -> bool:
 		direction = Vector2.RIGHT
 	var upgrades: Dictionary = player.get("upgrades", {})
 	var angle_degrees := GameConfig.SONAR_ANGLE_DEG + int(upgrades.get("sonar_angle", 0)) * 10.0
-	var cooldown := maxf(GameConfig.SONAR_COOLDOWN - int(upgrades.get("sonar_cooldown", 0)) * 0.12, 0.34)
+	if not passive and upgrades.has("ghost_run"):
+		return false
+	var cooldown := GameConfig.sonar_cooldown(upgrades)
+	var storm: bool = snapshot.get("environment", "") == "Echo Storm"
+	var reach := 1.5 if upgrades.has("long_echo") and not passive else 1.0
+	if passive:
+		angle_degrees = 360.0
 	var speed := GameConfig.SONAR_SPEED + int(upgrades.get("sonar_range", 0)) * 120.0
 	var half_angle := deg_to_rad(angle_degrees) * 0.5
 	var rays: Array = []
@@ -122,7 +130,7 @@ func trigger_sonar() -> bool:
 	for ray_index in range(GameConfig.SONAR_RAY_COUNT):
 		var ratio := float(ray_index) / float(GameConfig.SONAR_RAY_COUNT - 1)
 		var angle := lerpf(-half_angle, half_angle, ratio)
-		var traced := _trace_sonar_ray(origin, direction.rotated(angle))
+		var traced := _trace_sonar_ray(origin, direction.rotated(angle), 8 if storm else GameConfig.SONAR_MAX_BOUNCES)
 		rays.append(traced)
 		var hits: Array = traced["hits"]
 		if not hits.is_empty():
@@ -133,6 +141,11 @@ func trigger_sonar() -> bool:
 		GameConfig.SONAR_MAX_TRAVEL,
 		max_first_hit + maxf(520.0, max_first_hit * 0.55)
 	)
+	visible_travel *= reach * (1.6 if storm else 1.0)
+	if passive:
+		visible_travel = 190.0
+	if player.get("jammed", false):
+		visible_travel = minf(visible_travel, 100.0 if passive else 200.0)
 	var duration := maxf(visible_travel / speed + GameConfig.SONAR_FADE_TAIL, 0.9)
 	sonar_pulses.append({
 		"origin": origin,
@@ -152,7 +165,8 @@ func trigger_sonar() -> bool:
 		"revealed_mines": {},
 		"revealed_extraction": false,
 	})
-	sonar_cooldown_left = cooldown
+	if not passive:
+		sonar_cooldown_left = cooldown
 	queue_redraw()
 	return true
 
@@ -232,6 +246,10 @@ func get_local_position() -> Vector2:
 
 func _process(delta: float) -> void:
 	local_clock += delta
+	passive_timer -= delta
+	if passive_timer <= 0.0 and snapshot.get("phase") in ["playing", "extraction"]:
+		if get_local_player().get("upgrades", {}).has("passive") and trigger_sonar(true):
+			passive_timer = 3.0
 	sonar_cooldown_left = maxf(sonar_cooldown_left - delta, 0.0)
 
 	for index in range(sonar_pulses.size() - 1, -1, -1):
@@ -382,7 +400,7 @@ func _has_line_of_sight(origin: Vector2, target: Vector2) -> bool:
 	return true
 
 
-func _trace_sonar_ray(origin: Vector2, initial_direction: Vector2) -> Dictionary:
+func _trace_sonar_ray(origin: Vector2, initial_direction: Vector2, bounce_limit: int = GameConfig.SONAR_MAX_BOUNCES) -> Dictionary:
 	var segments: Array = []
 	var hits: Array = []
 	var current := origin
@@ -390,7 +408,7 @@ func _trace_sonar_ray(origin: Vector2, initial_direction: Vector2) -> Dictionary
 	var traveled := 0.0
 	var energy := 1.0
 
-	for bounce_index in range(GameConfig.SONAR_MAX_BOUNCES + 1):
+	for bounce_index in range(bounce_limit + 1):
 		var remaining := GameConfig.SONAR_MAX_TRAVEL - traveled
 		if remaining <= 0.5:
 			break
@@ -428,7 +446,7 @@ func _trace_sonar_ray(origin: Vector2, initial_direction: Vector2) -> Dictionary
 			"energy": energy,
 			"bounce": bounce_index,
 		})
-		if bounce_index >= GameConfig.SONAR_MAX_BOUNCES:
+		if bounce_index >= bounce_limit:
 			break
 
 		var wall: PackedVector2Array = walls[int(wall_hit["wall_index"])]
@@ -438,7 +456,7 @@ func _trace_sonar_ray(origin: Vector2, initial_direction: Vector2) -> Dictionary
 			normal = -normal
 		direction = direction.bounce(normal).normalized()
 		current = hit_point + direction * 1.1
-		energy *= 0.48
+		energy *= 0.76 if bounce_limit > GameConfig.SONAR_MAX_BOUNCES else 0.48
 
 	return {
 		"segments": segments,
@@ -525,7 +543,64 @@ func _draw() -> void:
 	_draw_world_objects()
 	_draw_players()
 	_draw_enemy_arrow()
+	_draw_objective_guides()
 	_draw_breath_meter()
+
+
+func _draw_objective_guides() -> void:
+	var player := get_local_player()
+	if player.is_empty() or player.waiting or player.downed or local_font == null:
+		return
+	var origin: Vector2 = player.pos
+	var occupied: Array[Vector2] = []
+	var route: PackedVector2Array = player.get("route", PackedVector2Array())
+	if Input.is_action_pressed("guide"):
+		for index in range(route.size()):
+			var progress := float(index) / route.size()
+			var wave := 0.5 + 0.5 * cos(progress * TAU - local_clock * 5.0)
+			draw_circle(route[index], (2.0 + wave * 1.8) / zoom_value, Color(0.45, 0.92, 1.0, (1.0 - progress) * 0.9))
+	if snapshot.phase == "extraction":
+		if origin.distance_to(snapshot.extraction_position) > GameConfig.EXTRACTION_RADIUS:
+			_draw_guide(origin, snapshot.extraction_position, "EXIT", Color.WHITE, occupied)
+	elif snapshot.phase == "playing":
+		for index in range(snapshot.nodes.size()):
+			var node: Dictionary = snapshot.nodes[index]
+			if not node.active and not node.get("locked", false):
+				_draw_guide(origin, node.pos, String.chr(65 + index), Color("#ffcf6a"), occupied)
+
+
+func _draw_guide(origin: Vector2, target: Vector2, label: String, tint: Color, occupied: Array[Vector2]) -> void:
+	var direction := origin.direction_to(target)
+	var distance := origin.distance_to(target) * zoom_value
+	var limit := get_viewport_rect().size.y * 0.37
+	var distant := distance > limit
+	var anchor := direction * minf(distance, limit)
+	var offset := GameConfig.NODE_RADIUS * zoom_value + 20.0
+	var marker := anchor + Vector2.UP * offset
+	if marker.length() < GameConfig.PLAYER_RADIUS * zoom_value + 24.0:
+		marker = anchor + Vector2.RIGHT * offset
+	if distant:
+		marker = anchor - direction * 38.0
+	# Keep bearings distinct when several nodes are in the same distant room.
+	for previous in occupied:
+		if marker.distance_to(previous) < 50.0:
+			marker = previous - direction * 52.0
+	occupied.append(marker)
+	var pulse := 0.5 + 0.5 * sin(local_clock * 4.0)
+	draw_set_transform(origin, 0.0, Vector2.ONE / zoom_value)
+	if distant:
+		var tip := marker + direction * (37.0 + pulse * 3.0 if label == "EXIT" else 26.0 + pulse * 4.0)
+		var wing := direction.orthogonal() * 6.0
+		draw_colored_polygon(PackedVector2Array([tip, tip - direction * 10.0 + wing, tip - direction * 10.0 - wing]), tint)
+	else:
+		var radius := GameConfig.NODE_RADIUS * zoom_value + 4.0 + pulse * 5.0
+		draw_arc(anchor, radius, 0, TAU, 48, Color(tint, 0.4 + pulse * 0.32), 1.6, true)
+	var width := 24.0 if label.length() == 1 else 46.0
+	var badge := Rect2(marker - Vector2(width, 22.0) * 0.5, Vector2(width, 22.0))
+	draw_rect(badge, Color("#09121c"))
+	draw_rect(badge, tint, false, 1.0)
+	draw_string(local_font, badge.position + Vector2(0, 16), label, HORIZONTAL_ALIGNMENT_CENTER, width, 14, tint)
+	draw_set_transform(Vector2.ZERO, 0.0, Vector2.ONE)
 
 
 func _draw_breath_meter() -> void:
@@ -540,16 +615,19 @@ func _draw_breath_meter() -> void:
 	var origin: Vector2 = player.pos + Vector2.DOWN * (40.0 + 38.0 * scale_factor)
 	draw_set_transform(origin, 0.0, Vector2.ONE * scale_factor)
 	draw_rect(Rect2(-118, -26, 236, 54), Color("#06131ef2"))
-	var text := "Breathe   F in green"
+	var required: int = snapshot.difficulty.checks
+	var text := "Hidden %d/%d   F in green" % [check.completed + 1, required]
 	var tint := Color("#92e9ff")
 	if check.has("success"):
-		text = "Breathing steady" if check.success else "They heard you gasp"
+		text = "Exposed • Try again"
+		if check.success:
+			text = "Hidden • Breath steady" if check.completed >= required else "Hidden • Steady %d/%d" % [check.completed, required]
 		tint = Color("#78ebbe") if check.success else Color("#ff8895")
 	else:
 		var rate := 200.0 / GameConfig.BREATH_DURATION
-		var left := -100.0 + (float(check.target) - GameConfig.BREATH_WINDOW) * rate
+		var left := -100.0 + (float(check.target) - GameConfig.breath_window(player.upgrades)) * rate
 		draw_rect(Rect2(-100, 8, 200, 6), Color("#324755"))
-		draw_rect(Rect2(left, 5, GameConfig.BREATH_WINDOW * 2.0 * rate, 12), Color("#55dab0"))
+		draw_rect(Rect2(left, 5, GameConfig.breath_window(player.upgrades) * 2.0 * rate, 12), Color("#55dab0"))
 		var x := clampf(-100.0 + elapsed * rate, -100.0, 100.0)
 		draw_line(Vector2(x, 0), Vector2(x, 22), Color.WHITE, 3.0)
 	draw_string(local_font, Vector2(-116, 6 if check.has("success") else -4), text, HORIZONTAL_ALIGNMENT_CENTER, 232, 15, tint)
@@ -852,6 +930,10 @@ func _draw_world_objects() -> void:
 			position + Vector2(-GameConfig.ENEMY_RADIUS * 0.82, GameConfig.ENEMY_RADIUS * 0.62),
 		])
 		draw_colored_polygon(points, Color(0.95, 0.16, 0.28, 0.9 * alpha_multiplier))
+		var kind: String = enemy.get("kind", "Hunter")
+		if kind != "Hunter" and local_font != null:
+			var caption := "Sleeping" if enemy.get("sleeping", false) else kind
+			draw_string(local_font, position + Vector2(-60, -24), caption, HORIZONTAL_ALIGNMENT_CENTER, 120, 14, Color(1, 0.74, 0.58, alpha_multiplier))
 		if enemy.get("stunned", false):
 			draw_arc(position, GameConfig.ENEMY_RADIUS + 10.0, 0, TAU, 24, Color(1.0, 0.81, 0.42, alpha_multiplier), 1.5, true)
 
@@ -905,7 +987,9 @@ func _draw_world_objects() -> void:
 		var effect_radius: float = effect["radius"]
 		var effect_color: Color = effect.get("color", Color.WHITE)
 		var life_ratio := clampf(float(effect.get("life", 0.0)) / maxf(float(effect.get("max_life", 1.0)), 0.001), 0.0, 1.0)
-		if effect.has("walker"):
+		if effect.has("alarm"):
+			draw_arc(effect_position, effect_radius * (1.0 - life_ratio), 0, TAU, 128, Color(effect_color, life_ratio), 3.0, true)
+		elif effect.has("walker"):
 			if effect["walker"] != local_peer_id:
 				continue
 			var running: bool = effect["sound"] == "run"

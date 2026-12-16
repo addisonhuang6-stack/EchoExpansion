@@ -17,6 +17,8 @@ var theme_font: Font
 var current_screen := "menu"
 var is_host := false
 var solo_mode := false
+var solo_paused := false
+var difficulty_index := 0
 var in_game := false
 var local_player_id := 0
 var local_player_name := ""
@@ -92,6 +94,7 @@ func _ready() -> void:
 	ui_layer.add_child(ui_root)
 	ui_root.theme = theme
 	modal_root = Control.new()
+	modal_root.z_index = 5
 	modal_root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	modal_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	modal_root.theme = theme
@@ -114,8 +117,15 @@ func _ready() -> void:
 		call_deferred("_create_host", true)
 
 
+func _unhandled_input(event: InputEvent) -> void:
+	if solo_mode and in_game and current_snapshot.get("phase") in ["playing", "extraction"]:
+		if event.is_action_pressed("ui_cancel"):
+			_toggle_pause()
+			get_viewport().set_input_as_handled()
+
+
 func _process(delta: float) -> void:
-	if not in_game:
+	if not in_game or solo_paused:
 		return
 
 	if is_host and game_sim != null:
@@ -146,6 +156,7 @@ func _setup_input_map() -> void:
 	_bind_key("sprint", KEY_SHIFT)
 	_bind_key("sonar", KEY_SPACE)
 	_bind_key("breath", KEY_F)
+	_bind_key("guide", KEY_Q)
 	_bind_key("reload", KEY_R)
 	_bind_key("interact", KEY_E)
 	_bind_key("mic_toggle", KEY_V)
@@ -245,6 +256,8 @@ func _style(
 
 
 func _setup_audio() -> void:
+	sound_players["rain"] = _make_audio_player(AudioSynth.downpour(), -16.0)
+	sound_players["alarm"] = _make_audio_player(AudioSynth.alarm(), -5.0)
 	sound_players["gasp"] = _make_audio_player(AudioSynth.gasp(), -3.0)
 	sound_players["walk"] = _make_audio_player(AudioSynth.footstep(false), -13.0)
 	sound_players["run"] = _make_audio_player(AudioSynth.footstep(true), -5.0)
@@ -295,6 +308,28 @@ func _show_main_menu(message: String = "") -> void:
 	body.add_child(subtitle)
 	body.add_child(_spacer(18))
 
+	var difficulty_label := _label("Difficulty   /   Solo & Host", 15, Color("#92e9ff"))
+	difficulty_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	body.add_child(difficulty_label)
+	var choices := HBoxContainer.new()
+	body.add_child(choices)
+	var details := _label("", 14)
+	details.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	body.add_child(details)
+	var group := ButtonGroup.new()
+	for index in range(GameConfig.DIFFICULTIES.size()):
+		var preset: Dictionary = GameConfig.DIFFICULTIES[index]
+		var choice := _button(preset.name, func() -> void:
+			difficulty_index = index
+			details.text = _difficulty_details(preset)
+		)
+		choice.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		choice.toggle_mode = true
+		choice.button_group = group
+		choice.add_theme_color_override("font_pressed_color", Color("#66e0ff"))
+		choice.button_pressed = index == difficulty_index
+		choices.add_child(choice)
+	details.text = _difficulty_details(GameConfig.DIFFICULTIES[difficulty_index])
 	body.add_child(_button("Solo", _on_solo_pressed))
 	body.add_child(_button("Host Game", _on_host_pressed))
 	body.add_child(_button("Join with Code", _show_join_screen))
@@ -320,6 +355,12 @@ func _show_main_menu(message: String = "") -> void:
 	footer.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	footer.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	body.add_child(footer)
+
+
+func _difficulty_details(preset: Dictionary) -> String:
+	return "%s   •   %d HP   •   Noise %d%%   •   Breath checks %d" % [
+		preset.name, preset.hp, roundi(preset.noise * 100.0), preset.checks
+	]
 
 
 func _show_join_screen(message: String = "") -> void:
@@ -765,7 +806,7 @@ func _start_server_game() -> void:
 		player_data.append({"id": 1, "name": local_player_name})
 	var game_seed := randi()
 	game_sim = GameSimulation.new()
-	game_sim.start_game(player_data, game_seed, 1)
+	game_sim.start_game(player_data, game_seed, 1, difficulty_index)
 	if OS.get_cmdline_user_args().has("--host-smoke"):
 		print("NETWORK_SMOKE_HOST_START players=", player_data.size())
 	if OS.get_cmdline_user_args().has("--advance-smoke"):
@@ -792,7 +833,7 @@ func _enter_game_mode() -> void:
 	previous_node_states.clear()
 	previous_interaction_ids.clear()
 	previous_shot_count = 0
-	previous_local_health = GameConfig.PLAYER_MAX_HEALTH
+	previous_local_health = 0.0
 	previous_phase = ""
 	intermission_key = ""
 	end_overlay_key = ""
@@ -890,6 +931,12 @@ func _apply_snapshot(new_snapshot: Dictionary) -> void:
 
 
 func _detect_audio_events(previous: Dictionary, next: Dictionary) -> void:
+	var rain: AudioStreamPlayer = sound_players["rain"]
+	var raining: bool = next.environment == "Downpour" and next.phase in ["playing", "extraction"]
+	if raining != rain.playing:
+		rain.playing = raining
+	if next.alarm_count > previous.get("alarm_count", next.alarm_count):
+		_play_sound("alarm")
 	for node_value in next.get("nodes", []):
 		var node: Dictionary = node_value
 		var node_id := int(node["id"])
@@ -964,9 +1011,9 @@ func _send_local_input(delta: float) -> void:
 		facing = player_position.angle_to_point(aim_position)
 
 	if is_host:
-		game_sim.set_player_input(local_player_id, input_vector, facing, sprinting)
+		game_sim.set_player_input(local_player_id, input_vector, facing, sprinting, Input.is_action_pressed("guide"))
 	else:
-		rpc_id(1, "server_input", input_vector, facing, sprinting)
+		rpc_id(1, "server_input", input_vector, facing, sprinting, Input.is_action_pressed("guide"))
 
 
 func _handle_game_input() -> void:
@@ -1110,10 +1157,10 @@ func _debug_advance_network_level() -> void:
 
 
 @rpc("any_peer", "call_remote", "unreliable_ordered")
-func server_input(move_input: Vector2, facing: float, sprinting: bool) -> void:
+func server_input(move_input: Vector2, facing: float, sprinting: bool, guiding: bool = false) -> void:
 	if not multiplayer.is_server() or game_sim == null:
 		return
-	game_sim.set_player_input(multiplayer.get_remote_sender_id(), move_input, facing, sprinting)
+	game_sim.set_player_input(multiplayer.get_remote_sender_id(), move_input, facing, sprinting, guiding)
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -1294,14 +1341,24 @@ func _update_hud() -> void:
 	elif phase_now == "victory":
 		hud_objective_label.text = "Extracted"
 	else:
-		hud_objective_label.text = "Nodes %d / %d" % [active_nodes, total_nodes]
+		if level % 3 == 0 and active_nodes < total_nodes:
+			hud_objective_label.text = "Relay   A → B → C     Activate %s" % String.chr(65 + active_nodes)
+		else:
+			hud_objective_label.text = "Nodes %d / %d    Follow gold markers" % [active_nodes, total_nodes]
 
 	var player := _find_local_player(current_snapshot)
+	var environment: String = current_snapshot.environment
+	if not environment.is_empty() and phase_now in ["playing", "extraction"]:
+		hud_controls_label.text = "%s • %s" % [environment, GameConfig.EVENT_HINTS[environment]]
+	if player.get("upgrades", {}).has("ghost_run"):
+		hud_controls_label.text += "\nGhost Run • Active sonar disabled"
+	elif player.get("jammed", false):
+		hud_controls_label.text += "\nDevourer nearby • Sonar disrupted"
 	if not player.is_empty():
 		var health := int(ceil(float(player.get("health", 0.0))))
 		var ammo := int(player.get("ammo", 0))
 		var reserve := int(player.get("reserve", 0))
-		hud_health_label.text = "HP %d" % health
+		hud_health_label.text = "HP %d / %d   %s" % [health, current_snapshot.difficulty.hp, current_snapshot.difficulty.name]
 		if player.get("downed", false):
 			hud_health_label.text = "Down  %.0f s" % float(player.get("down_timer", 0.0))
 			hud_health_label.add_theme_color_override("font_color", Color("#ff657c"))
@@ -1315,7 +1372,13 @@ func _update_hud() -> void:
 		var cooldowns: Dictionary = player.get("ability_cooldowns", {})
 		hud_abilities_label.text = _format_abilities(upgrades, cooldowns)
 
-	hud_room_label.text = "Solo" if solo_mode else "Room %s" % current_room_code
+	hud_room_label.text = "Solo    •    Esc Pause" if solo_mode else "Room %s" % current_room_code
+	var scan := "Sonar ready"
+	if player.get("upgrades", {}).has("ghost_run"):
+		scan = "Sonar offline"
+	elif world_view.sonar_cooldown_left > 0.0:
+		scan = "Sonar %.1fs" % world_view.sonar_cooldown_left
+	hud_room_label.text += "\nHold Q for route    •    " + scan
 	hud_mic_label.visible = not solo_mode
 	hud_mic_label.text = "V  Mic %s" % ("on" if voice_chat.microphone_enabled else "off")
 	hud_mic_label.add_theme_color_override(
@@ -1323,6 +1386,8 @@ func _update_hud() -> void:
 		Color("#66e0ff") if voice_chat.microphone_enabled else Color("#8b9aa2")
 	)
 	hud_prompt_label.text = _build_interaction_prompt(player)
+	if Input.is_action_pressed("guide") and player.get("guiding", false) and player.get("route", []).is_empty() and hud_prompt_label.text.is_empty() and phase_now in ["playing", "extraction"]:
+		hud_prompt_label.text = "Route blocked • Check nearby doors"
 	_update_intermission_overlay()
 
 
@@ -1368,7 +1433,7 @@ func _build_interaction_prompt(player: Dictionary) -> String:
 			prompt_text = "[ E ] %s" % ("Set table upright" if nearby_table.get("flipped", false) else "Flip table")
 	for node_value in current_snapshot.get("nodes", []):
 		var node: Dictionary = node_value
-		if node.get("active", false):
+		if node.get("active", false) or node.get("locked", false):
 			continue
 		var node_distance := player_position.distance_to(node["pos"])
 		if node_distance <= GameConfig.NODE_INTERACT_RADIUS and node_distance < prompt_distance:
@@ -1552,7 +1617,31 @@ func _count_votes(raw_votes: Dictionary) -> Dictionary:
 	return counts
 
 
-func _build_end_overlay(phase_now: String) -> void:
+func _toggle_pause() -> void:
+	solo_paused = not solo_paused
+	world_view.set_process(not solo_paused)
+	for sound in sound_players.values():
+		sound.stream_paused = solo_paused
+	_clear_modal()
+	if not solo_paused:
+		return
+	var body := _modal_body()
+	body.add_child(_label("Paused", 34, Color("#92e9ff")))
+	var goal := "Follow gold markers and press E to activate nodes."
+	if current_snapshot.phase == "extraction":
+		goal = "Return to the white exit zone."
+	elif int(current_snapshot.level) % 3 == 0:
+		goal = "Relay: use E to activate A, then B, then C."
+	body.add_child(_label(goal, 17))
+	body.add_child(_label("Hold Q    Trace the next stretch of your route", 16))
+	body.add_child(_label("Space     Scan in the direction of the mouse", 16))
+	body.add_child(_label("F    Press in the green zone to stay hidden", 16))
+	body.add_child(_label("Shift       Run faster and make more noise", 16))
+	body.add_child(_button("Resume   /   Esc", _toggle_pause))
+	body.add_child(_button("End Run and Return to Menu", _show_main_menu))
+
+
+func _modal_body() -> VBoxContainer:
 	_clear_modal()
 	var dim := ColorRect.new()
 	dim.color = Color(0.003, 0.005, 0.008, 0.9)
@@ -1568,6 +1657,11 @@ func _build_end_overlay(phase_now: String) -> void:
 	var body := VBoxContainer.new()
 	body.add_theme_constant_override("separation", 14)
 	panel.add_child(body)
+	return body
+
+
+func _build_end_overlay(phase_now: String) -> void:
+	var body := _modal_body()
 	var title_text := "Signal Lost" if phase_now == "failed" else "Team Extracted"
 	var subtitle_text := "Everyone is down. The run is over." if phase_now == "failed" else "Your team followed the echoes out of the dark."
 	var title := _label(title_text, 38, Color("#ff657c") if phase_now == "failed" else Color("#eef9ff"))
@@ -1576,6 +1670,8 @@ func _build_end_overlay(phase_now: String) -> void:
 	var subtitle := _label(subtitle_text, 16, Color(0.65, 0.75, 0.8))
 	subtitle.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	body.add_child(subtitle)
+	if solo_mode:
+		body.add_child(_button("Play Again", _on_solo_pressed))
 	body.add_child(_button("Main Menu", _show_main_menu))
 
 
@@ -1585,6 +1681,12 @@ func _on_microphone_changed(_active: bool) -> void:
 
 
 func _reset_session() -> void:
+	solo_paused = false
+	world_view.set_process(true)
+	for sound in sound_players.values():
+		sound.stream_paused = false
+	sound_players["rain"].stop()
+	sound_players["alarm"].stop()
 	voice_chat.stop_for_menu()
 	if multiplayer.multiplayer_peer != null:
 		multiplayer.multiplayer_peer.close()

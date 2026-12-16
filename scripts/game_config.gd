@@ -16,12 +16,23 @@ const TABLE_NOISE_RADIUS := 360.0
 const PLAYER_RADIUS := 17.0
 const PLAYER_WALK_SPEED := 155.0
 const PLAYER_RUN_SPEED := 250.0
-const PLAYER_MAX_HEALTH := 100.0
+const DIFFICULTIES := [
+	{"name": "Easy", "hp": 150.0, "noise": 0.65, "checks": 1},
+	{"name": "Normal", "hp": 100.0, "noise": 1.0, "checks": 2},
+	{"name": "Hard", "hp": 80.0, "noise": 1.2, "checks": 3},
+]
 const WALK_NOISE_RADIUS := 105.0
 const RUN_NOISE_RADIUS := 235.0
 const WALK_NOISE_INTERVAL := 0.48
 const RUN_NOISE_INTERVAL := 0.30
 
+const EVENTS := ["Downpour", "Blackout Alarm", "Echo Storm", "Absolute Silence"]
+const EVENT_HINTS := {
+	"Downpour": "Quieter steps • muffled sound",
+	"Blackout Alarm": "Alarm every 8s draws enemies",
+	"Echo Storm": "Extra reflections",
+	"Absolute Silence": "Noise radius +50%",
+}
 const SONAR_ANGLE_DEG := 60.0
 const SONAR_COOLDOWN := 0.86
 const SONAR_SPEED := 1080.0
@@ -170,6 +181,14 @@ const UPGRADE_POOL := [
 		"description": "[4] Alert, damage and slow enemies",
 		"tag": "Defense",
 	},
+	{"id": "long_echo", "title": "Long Echo", "tag": "Trade-off",
+		"description": "+50% sonar reach, alerts nearby enemies"},
+	{"id": "ghost_run", "title": "Ghost Run", "tag": "Trade-off",
+		"description": "Silent sprint, lose active sonar"},
+	{"id": "calm", "title": "Calm Focus", "tag": "Trade-off",
+		"description": "Wider breath window, -15% speed"},
+	{"id": "passive", "title": "Echo Sense", "tag": "Trade-off",
+		"description": "Passive scans, double sonar cooldown"},
 ]
 
 
@@ -199,3 +218,11 @@ static func upgrade_by_id(upgrade_id: String) -> Dictionary:
 			return upgrade.duplicate(true)
 	return {}
 
+
+static func sonar_cooldown(upgrades: Dictionary) -> float:
+	var base := maxf(SONAR_COOLDOWN - int(upgrades.get("sonar_cooldown", 0)) * 0.12, 0.34)
+	return base * 2.0 if upgrades.has("passive") else base
+
+
+static func breath_window(upgrades: Dictionary) -> float:
+	return 0.35 if upgrades.has("calm") else BREATH_WINDOW

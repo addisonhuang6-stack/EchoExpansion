@@ -4,6 +4,8 @@ var failures: Array[String] = []
 
 
 func _initialize() -> void:
+	_test_late_game()
+	_test_breath_difficulty()
 	_test_room_codes()
 	_test_player_scaling()
 	_test_combat_and_rescue()
@@ -28,6 +30,96 @@ func _initialize() -> void:
 func _expect(condition: bool, message: String) -> void:
 	if not condition:
 		failures.append(message)
+
+
+func _test_late_game() -> void:
+	var sim := GameSimulation.new()
+	sim.start_game([{"id": 1, "name": "Scout"}], 4458, 1)
+	var seen := []
+	for floor_number in range(2, 8):
+		sim.level = floor_number
+		sim._begin_level()
+		if floor_number <= 5:
+			_expect(not seen.has(sim.environment), "Events must rotate before repeating")
+			seen.append(sim.environment)
+	var player: Dictionary = sim.players[1]
+	var tracker: Dictionary = sim.enemies[4]
+	var sleeper: Dictionary = sim.enemies[6]
+	_expect(tracker.kind == "Tracker" and sleeper.sleeping, "Specialists must join the campaign")
+	sim.enemies[5].pos = player.pos
+	_expect(sim.snapshot().players[0].jammed, "Nearby Devourer must disrupt scans")
+	sim.server_time = 1.0
+	sleeper.pos = player.pos
+	tracker.pos = player.pos + Vector2(180, 0)
+	sim._emit_noise(player.pos, 105.0, 1)
+	_expect(sleeper.sleeping, "Quiet steps must leave Sleepers asleep")
+	sim._update_enemies(0.01)
+	_expect(tracker.noise_source == 1, "Tracker must acquire recent sounds outside normal range")
+	sim.environment = "Blackout Alarm"
+	sim.server_time = 9.0
+	sim.next_alarm = 8.0
+	sim._update_environment()
+	_expect(sim.trail.is_empty() and not sleeper.sleeping and sim.alarm_count == 1, "Alarm wakes sleepers after traces expire")
+	_disable_enemy_threat(sim)
+	sim.set_player_input(1, Vector2.RIGHT, 0.0, true)
+	player.upgrades = {"ghost_run": 1, "passive": 1}
+	sim._update_players(0.05)
+	sim.request_sonar(1, Vector2.RIGHT)
+	_expect(sim.trail.is_empty() and sim.pending_sonar_alerts.is_empty(), "Ghost Run disables footsteps and active scans")
+	_expect(GameConfig.sonar_cooldown(player.upgrades) == 2.0 * GameConfig.SONAR_COOLDOWN, "Passive scans double cooldown")
+	for event in ["Downpour", "Absolute Silence"]:
+		sim.environment = event
+		player.upgrades = {}
+		player.noise_timer = 0.0
+		sim._update_players(0.02)
+		var factor := 0.45 if event == "Downpour" else 1.5
+		_expect(is_equal_approx(sim.trail.back().radius, GameConfig.RUN_NOISE_RADIUS * factor), "Apply event noise modifiers")
+
+
+func _test_breath_difficulty() -> void:
+	for index in range(GameConfig.DIFFICULTIES.size()):
+		var sim := GameSimulation.new()
+		sim.start_game([{"id": 1, "name": "Scout"}], 4458, 1, index)
+		var player: Dictionary = sim.players[1]
+		var enemy: Dictionary = sim.enemies.values()[0]
+		var preset: Dictionary = GameConfig.DIFFICULTIES[index]
+		_expect(player.health == preset.hp, "Difficulty should set starting HP")
+		enemy.pos = player.pos + Vector2(32, 0)
+		sim.set_player_input(1, Vector2.RIGHT, 0.0, false)
+		sim._update_players(0.02)
+		_expect(is_equal_approx(sim.pulse_events.back().radius, 105.0 * preset.noise), "Scale footstep rings")
+		_expect(sim._is_hidden(player), "Walking into range immediately triggers protection")
+		var first_round: int = player.breath.round
+		sim.set_player_input(1, Vector2.RIGHT, 0.0, true)
+		sim._update_breath(player)
+		_expect(player.breath.round == first_round, "Sprinting must not restart the check")
+		for number in range(preset.checks):
+			sim._update_breath(player)
+			_expect(enemy.noise_source == -1, "Breathing must clear prior tracking")
+			sim._emit_noise(player.pos, 300.0, 1)
+			_expect(enemy.path_target == Vector2.INF, "Hidden players cannot attract enemies")
+			_expect(sim._closest_attackable_player(enemy.pos) == -1, "Skip hidden targets")
+			sim._damage_player(1, 25.0)
+			_expect(player.health == preset.hp, "Protect players during the check")
+			sim.server_time = player.breath.start + player.breath.target
+			sim.request_breath(1, player.breath.round)
+			_expect(player.breath.completed == number + 1, "Count each successful check once")
+			sim.server_time += 0.9
+		sim.server_time += 5.0
+		sim._update_breath(player)
+		_expect(sim._is_hidden(player) and player.breath.success, "Stay hidden after the final check")
+		sim.set_player_input(1, Vector2.RIGHT, 0.0, false)
+		sim._update_breath(player)
+		_expect(sim._closest_attackable_player(enemy.pos) == -1, "Movement preserves protection")
+		for other in sim.enemies.values():
+			other.pos = player.pos + Vector2(400, 0)
+		sim._update_breath(player)
+		_expect(player.breath.is_empty(), "Leaving range resets the encounter")
+		enemy.pos = player.pos + Vector2(32, 0)
+		sim.set_player_input(1, Vector2.RIGHT, 0.0, true)
+		sim._update_breath(player)
+		sim.request_breath(1, player.breath.round)
+		_expect(not sim._is_hidden(player) and enemy.path_target == player.pos, "A missed check reveals the player")
 
 
 func _test_room_codes() -> void:
@@ -227,14 +319,18 @@ func _test_enemy_hears_sonar() -> void:
 	var target_enemy: Dictionary = simulation.enemies.values()[0]
 	target_enemy["alive"] = true
 	target_enemy["respawn_in"] = 0.0
-	target_enemy["pos"] = simulation.players[1]["pos"] + Vector2(220, 0)
+	target_enemy["pos"] = simulation.players[1]["pos"] + Vector2(320, 0)
 	simulation.request_sonar(1, Vector2.RIGHT)
-	for _step in range(3):
+	for _step in range(4):
 		simulation.tick(0.08)
 	_expect(
 		target_enemy["path_target"] == simulation.players[1]["pos"],
 		"An enemy directly touched by the sonar wave should investigate the source"
 	)
+	target_enemy.pos = simulation.players[1].pos + Vector2(220, 0)
+	simulation.tick(0.02)
+	_expect(simulation._is_hidden(simulation.players[1]), "Approaching enemies trigger breathing at rest")
+	_expect(target_enemy.noise_source == -1, "Breathing clears sonar tracking")
 
 
 func _test_door_and_table_interactions() -> void:
@@ -278,7 +374,7 @@ func _test_corridors() -> void:
 		_expect(sim.corridors.size() == 1, "Each shared border needs exactly one corridor")
 		var door: Dictionary = sim.doors[0]
 		var entrance: Vector2 = door["pos"]
-		var inward: Vector2 = door["inward"]
+		var inward := sim.corridors[0].get_center().direction_to(entrance)
 		var start := entrance + inward * 56.0
 		var end := entrance - inward * (GameConfig.CORRIDOR_LENGTH + 56.0)
 		var middle := start.lerp(end, 0.5)
@@ -315,6 +411,12 @@ func _test_full_campaign() -> void:
 		_disable_enemy_threat(simulation)
 		var interactive_id: int = simulation.players.keys()[0]
 		var node_ids := simulation.nodes.keys()
+		if simulation.level % 3 == 0:
+			simulation._activate_node(node_ids[1], interactive_id)
+			_expect(not simulation.nodes[node_ids[1]].active, "Relay must reject B before A")
+		simulation.set_player_input(interactive_id, Vector2.ZERO, 0.0, false, true)
+		var route: PackedVector2Array = simulation.snapshot().players[0].route
+		_expect(not route.is_empty() and route.size() <= 16, "Guide must show a short playable route")
 		for node_id_value in node_ids:
 			var path_probe: Dictionary = simulation.nodes[node_id_value]
 			var path := simulation._find_nav_path(

@@ -4,6 +4,24 @@ extends RefCounted
 const SAMPLE_RATE := 22050
 
 
+static func downpour() -> AudioStreamWAV:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 8294
+	var rain := _build_stream(2.0, func(_time: float) -> float:
+		return rng.randf_range(-0.18, 0.18) + (0.35 if rng.randf() < 0.003 else 0.0)
+	)
+	rain.loop_mode = AudioStreamWAV.LOOP_FORWARD
+	rain.loop_end = rain.data.size() / 2
+	return rain
+
+
+static func alarm() -> AudioStreamWAV:
+	return _build_stream(1.2, func(time: float) -> float:
+		var beat := fmod(time, 0.6)
+		return 0.21 * sin(TAU * 470.0 * time) * sin(PI * beat / 0.6)
+	)
+
+
 static func gasp() -> AudioStreamWAV:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 934

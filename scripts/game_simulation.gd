@@ -7,7 +7,13 @@ var phase_time := 0.0
 var phase := "idle"
 var level := 1
 var host_id := 1
+var difficulty: Dictionary = GameConfig.DIFFICULTIES[1]
 var map_revision := 0
+var environment := ""
+var event_bag: Array = []
+var next_alarm := 0.0
+var alarm_count := 0
+var trail: Array = []
 
 var players: Dictionary = {}
 var enemies: Dictionary = {}
@@ -40,10 +46,13 @@ var next_map_object_id := 1
 
 var nav := AStarGrid2D.new()
 var nav_region := Rect2i()
-var nav_cell_size := 32.0
+var nav_cell_size := 16.0
 
 
-func start_game(player_data: Array, seed_value: int, authority_id: int) -> void:
+func start_game(player_data: Array, seed_value: int, authority_id: int, difficulty_index: int = 1) -> void:
+	difficulty = GameConfig.DIFFICULTIES[clampi(difficulty_index, 0, GameConfig.DIFFICULTIES.size() - 1)]
+	event_bag.clear()
+	alarm_count = 0
 	rng.seed = seed_value
 	host_id = authority_id
 	server_time = 0.0
@@ -99,6 +108,7 @@ func tick(delta: float) -> void:
 		_prune_events(delta)
 		return
 
+	_update_environment()
 	_update_players(delta)
 	_update_pending_sonar_alerts()
 	_update_enemies(delta)
@@ -108,7 +118,7 @@ func tick(delta: float) -> void:
 	_prune_events(delta)
 
 
-func set_player_input(peer_id: int, move_input: Vector2, facing: float, sprinting: bool) -> void:
+func set_player_input(peer_id: int, move_input: Vector2, facing: float, sprinting: bool, guiding: bool = false) -> void:
 	if not players.has(peer_id):
 		return
 	var player: Dictionary = players[peer_id]
@@ -119,6 +129,7 @@ func set_player_input(peer_id: int, move_input: Vector2, facing: float, sprintin
 	player["input_move"] = move_input.limit_length(1.0)
 	player["facing"] = facing
 	player["sprinting"] = sprinting
+	player["guiding"] = guiding
 
 
 func request_sonar(peer_id: int, direction: Vector2) -> void:
@@ -136,7 +147,11 @@ func request_sonar(peer_id: int, direction: Vector2) -> void:
 	var angle_degrees := GameConfig.SONAR_ANGLE_DEG + int(player["upgrades"].get("sonar_angle", 0)) * 10.0
 	var half_angle := deg_to_rad(angle_degrees) * 0.5
 	var speed := GameConfig.SONAR_SPEED + int(player["upgrades"].get("sonar_range", 0)) * 120.0
-	var cooldown := maxf(GameConfig.SONAR_COOLDOWN - int(player["upgrades"].get("sonar_cooldown", 0)) * 0.12, 0.34)
+	if player.upgrades.has("ghost_run"):
+		return
+	var cooldown := GameConfig.sonar_cooldown(player.upgrades)
+	if player.upgrades.has("long_echo"):
+		_emit_noise(origin, 520.0 * _noise_scale(), peer_id)
 	player["sonar_ready_at"] = server_time + cooldown
 
 	for enemy_value in enemies.values():
@@ -145,6 +160,8 @@ func request_sonar(peer_id: int, direction: Vector2) -> void:
 			continue
 		var offset: Vector2 = enemy["pos"] - origin
 		var distance := offset.length()
+		if _jammed(origin) and distance > 200.0:
+			continue
 		if distance <= 1.0:
 			continue
 		var angular_padding := asin(clampf(GameConfig.ENEMY_RADIUS / distance, 0.0, 1.0))
@@ -154,6 +171,7 @@ func request_sonar(peer_id: int, direction: Vector2) -> void:
 		if not _has_sound_line_of_sight(origin, enemy["pos"]):
 			continue
 		pending_sonar_alerts.append({
+			"source": peer_id,
 			"enemy_id": int(enemy["id"]),
 			"origin": origin,
 			"reach_at": server_time + distance / speed,
@@ -212,7 +230,7 @@ func request_shoot(peer_id: int) -> void:
 		"max_life": 0.14,
 		"owner": peer_id,
 	})
-	_emit_noise(origin, 1000000.0)
+	_emit_noise(origin, 1000000.0, peer_id)
 
 
 func request_reload(peer_id: int) -> void:
@@ -262,7 +280,7 @@ func request_interact(peer_id: int) -> void:
 
 	for node_key in nodes.keys():
 		var node: Dictionary = nodes[node_key]
-		if node["active"]:
+		if node["active"] or node.locked:
 			continue
 		var distance := player_position.distance_to(node["pos"])
 		if distance <= GameConfig.NODE_INTERACT_RADIUS and distance < nearest_distance:
@@ -282,28 +300,29 @@ func request_interact(peer_id: int) -> void:
 
 	match nearest_type:
 		"door":
-			_toggle_door(nearest_door, player_position)
+			_toggle_door(nearest_door, player_position, peer_id)
 		"table":
-			_toggle_table(nearest_table)
+			_toggle_table(nearest_table, peer_id)
 		"node":
 			_activate_node(nearest_node_id, peer_id)
 		"rescue":
 			_rescue_player(nearest_player_id, peer_id)
 
 
-func _toggle_door(door: Dictionary, player_position: Vector2) -> void:
+func _toggle_door(door: Dictionary, player_position: Vector2, peer_id: int = -1) -> void:
 	var was_open := bool(door["open"])
 	if was_open and not _can_close_door(door, player_position):
 		return
 	var state_key := str(door["state_key"])
 	door_states[state_key] = not was_open
-	_emit_noise(door["pos"], GameConfig.DOOR_NOISE_RADIUS)
+	var radius := GameConfig.DOOR_NOISE_RADIUS * _noise_scale()
+	_emit_noise(door["pos"], radius, peer_id)
 	interaction_events.append({
 		"id": next_effect_id,
 		"type": "door",
 		"open": not was_open,
 		"pos": door["pos"],
-		"radius": GameConfig.DOOR_NOISE_RADIUS,
+		"radius": radius,
 		"life": 0.85,
 		"max_life": 0.85,
 	})
@@ -339,18 +358,19 @@ func _entity_blocks_door(position: Vector2, door: Dictionary, entity_radius: flo
 	)
 
 
-func _toggle_table(table: Dictionary) -> void:
+func _toggle_table(table: Dictionary, peer_id: int = -1) -> void:
 	var state_key := str(table["state_key"])
 	var flipped := not bool(furniture_states.get(state_key, false))
 	furniture_states[state_key] = flipped
 	var position: Vector2 = table["center"]
-	_emit_noise(position, GameConfig.TABLE_NOISE_RADIUS)
+	var radius := GameConfig.TABLE_NOISE_RADIUS * _noise_scale()
+	_emit_noise(position, radius, peer_id)
 	interaction_events.append({
 		"id": next_effect_id,
 		"type": "table",
 		"flipped": flipped,
 		"pos": position,
-		"radius": GameConfig.TABLE_NOISE_RADIUS,
+		"radius": radius,
 		"life": 0.75,
 		"max_life": 0.75,
 	})
@@ -478,6 +498,31 @@ func remove_player(peer_id: int) -> void:
 			_check_team_state()
 
 
+func _route_for(player: Dictionary) -> PackedVector2Array:
+	if not player.get("guiding", false) or phase not in ["playing", "extraction"]:
+		return PackedVector2Array()
+	var origin: Vector2 = player.pos
+	var goals: Array[Vector2] = []
+	if phase == "extraction":
+		goals.append(extraction_position)
+	else:
+		for node in nodes.values():
+			if not node.active and not node.locked:
+				goals.append(node.pos)
+	if player.get("route_goals") == goals and player.route_map == map_revision and server_time < player.route_until:
+		return player.route
+	player.route_goals = goals
+	player.route_map = map_revision
+	player.route_until = server_time + 0.2
+	var best := PackedVector2Array()
+	for goal in goals:
+		var path := _find_nav_path(origin, goal)
+		if not path.is_empty() and (best.is_empty() or path.size() < best.size()):
+			best = path
+	player.route = best.slice(0, 16)
+	return player.route
+
+
 func snapshot() -> Dictionary:
 	var public_players: Array = []
 	for player_value in players.values():
@@ -489,6 +534,9 @@ func snapshot() -> Dictionary:
 			"pos": player["pos"],
 			"facing": player["facing"],
 			"health": player["health"],
+			"jammed": _jammed(player.pos),
+			"guiding": player.get("guiding", false),
+			"route": _route_for(player),
 			"breath": player["breath"].duplicate(),
 			"ammo": player["ammo"],
 			"reserve": player["reserve"],
@@ -508,6 +556,8 @@ func snapshot() -> Dictionary:
 		public_enemies.append({
 			"id": enemy["id"],
 			"pos": enemy["pos"],
+			"kind": enemy.kind,
+			"sleeping": enemy.sleeping,
 			"health": enemy["health"],
 			"alive": enemy["alive"],
 			"stunned": float(enemy["stun_until"]) > server_time,
@@ -520,6 +570,7 @@ func snapshot() -> Dictionary:
 			"id": node["id"],
 			"pos": node["pos"],
 			"active": node["active"],
+			"locked": node.locked,
 		})
 
 	var public_decoys: Array = []
@@ -543,6 +594,9 @@ func snapshot() -> Dictionary:
 
 	return {
 		"server_time": server_time,
+		"difficulty": difficulty.duplicate(),
+		"environment": environment,
+		"alarm_count": alarm_count,
 		"phase": phase,
 		"phase_time": phase_time,
 		"level": level,
@@ -595,7 +649,7 @@ func _make_player(peer_id: int, player_name: String, color_index: int) -> Dictio
 		"breath": {},
 		"breath_round": 0,
 		"radius": GameConfig.PLAYER_RADIUS,
-		"health": GameConfig.PLAYER_MAX_HEALTH,
+		"health": float(difficulty.hp),
 		"downed": false,
 		"waiting": false,
 		"down_timer": 0.0,
@@ -617,7 +671,46 @@ func _make_player(peer_id: int, player_name: String, color_index: int) -> Dictio
 	}
 
 
+func _jammed(position: Vector2) -> bool:
+	for enemy in enemies.values():
+		if enemy.alive and enemy.kind == "Devourer" and enemy.pos.distance_to(position) <= 340.0:
+			return true
+	return false
+
+
+func _update_environment() -> void:
+	while not trail.is_empty() and trail.front().expires <= server_time:
+		trail.pop_front()
+	if environment == "Blackout Alarm" and server_time >= next_alarm:
+		next_alarm = server_time + 8.0
+		alarm_count += 1
+		var origin: Vector2 = nodes.values()[0].pos
+		_emit_noise(origin, 1600.0)
+		_add_pulse_event(origin, 1600.0, 1.2, Color("#ff8255"))
+		pulse_events.back()["alarm"] = true
+
+
+func _node_position(room: Vector2i, index: int) -> Vector2:
+	var origin: Vector2 = players.values()[0].pos
+	var candidate := Vector2.ZERO
+	for attempt in range(30):
+		candidate = _random_point_in_room(room, 72.0 if attempt < 8 else 46.0, index + attempt * 3)
+		if nodes.values().any(func(node): return node.pos.distance_to(candidate) < 100.0):
+			continue
+		if not _find_nav_path(origin, candidate).is_empty():
+			return candidate
+	return candidate
+
+
 func _begin_level() -> void:
+	trail.clear()
+	environment = ""
+	if level > 1:
+		if event_bag.is_empty():
+			event_bag = GameConfig.EVENTS.duplicate()
+			_shuffle_array(event_bag)
+		environment = event_bag.pop_back()
+		next_alarm = server_time + 8.0
 	phase = "playing"
 	phase_time = 0.0
 	nodes.clear()
@@ -633,9 +726,10 @@ func _begin_level() -> void:
 		next_node_id += 1
 		nodes[node_id] = {
 			"id": node_id,
-			"pos": _random_point_in_room(objective_room, 72.0, index),
+			"pos": _node_position(objective_room, index),
 			"active": false,
 			"room": objective_room,
+			"locked": level % 3 == 0 and index > 0,
 		}
 
 	var target_enemy_count := GameConfig.enemy_count_for_level(players.size(), level)
@@ -662,15 +756,20 @@ func _spawn_players_in_room(room_coord: Vector2i) -> void:
 		var player: Dictionary = player_value
 		var angle := TAU * float(index) / float(maxi(players.size(), 1))
 		player["pos"] = center + Vector2.from_angle(angle) * 42.0
-		player["health"] = GameConfig.PLAYER_MAX_HEALTH
+		player["health"] = float(difficulty.hp)
 		player["downed"] = false
 		player["waiting"] = false
 		player["down_timer"] = 0.0
 		index += 1
 
 
+func _is_hidden(player: Dictionary) -> bool:
+	var check: Dictionary = player["breath"]
+	return check.has("round") and check.get("success", true)
+
+
 func _update_breath(player: Dictionary) -> void:
-	if player["downed"] or player["waiting"] or player["input_move"].length_squared() > 0.001:
+	if player["downed"] or player["waiting"]:
 		player["breath"] = {}
 		return
 	var nearby := false
@@ -683,18 +782,21 @@ func _update_breath(player: Dictionary) -> void:
 		return
 	var check: Dictionary = player["breath"]
 	if check.is_empty():
-		player["breath"] = {"start": server_time + 0.5}
+		check = {"start": server_time, "completed": 0}
+		player["breath"] = check
+	if check.completed >= difficulty.checks:
 		return
-	if server_time < check.start:
-		return
+	if check.has("success") and server_time >= check.retry_at:
+		check = {"start": server_time, "completed": check.completed}
+		player["breath"] = check
 	if not check.has("round"):
+		for enemy in enemies.values():
+			if enemy.get("noise_source", -1) == player.id:
+				_set_enemy_destination(enemy, Vector2.INF)
 		player["breath_round"] += 1
 		check.round = player["breath_round"]
 		check.target = 1.0 + 0.15 * (int(check.round) % 4)
-	elif check.has("success"):
-		if server_time >= check.retry_at:
-			player["breath"] = {"start": server_time}
-	elif server_time > check.start + check.target + GameConfig.BREATH_WINDOW + 0.10:
+	elif not check.has("success") and server_time > check.start + check.target + GameConfig.breath_window(player.upgrades) + 0.10:
 		_finish_breath(player, false)
 
 
@@ -709,16 +811,18 @@ func request_breath(peer_id: int, round_id: int) -> void:
 		return
 	var offset: float = server_time - check.start - check.target
 	var grace := 0.10 if peer_id != 1 else 0.0
-	_finish_breath(player, offset >= -GameConfig.BREATH_WINDOW and offset <= GameConfig.BREATH_WINDOW + grace)
+	_finish_breath(player, offset >= -GameConfig.breath_window(player.upgrades) and offset <= GameConfig.breath_window(player.upgrades) + grace)
 
 
 func _finish_breath(player: Dictionary, success: bool) -> void:
 	var check: Dictionary = player["breath"]
+	check.completed = check.completed + 1 if success else 0
 	check.success = success
 	check.retry_at = server_time + 0.85
 	if not success:
-		_emit_noise(player["pos"], GameConfig.BREATH_RADIUS)
-		_add_pulse_event(player["pos"], GameConfig.BREATH_RADIUS, 0.65, Color("#ff7183"))
+		var radius := GameConfig.BREATH_RADIUS * _noise_scale()
+		_emit_noise(player["pos"], radius, player.id)
+		_add_pulse_event(player["pos"], radius, 0.65, Color("#ff7183"))
 		var pulse: Dictionary = pulse_events.back()
 		pulse["walker"] = player["id"]
 		pulse["sound"] = "gasp"
@@ -750,6 +854,8 @@ func _update_players(delta: float) -> void:
 		var speed := GameConfig.PLAYER_WALK_SPEED + int(player["upgrades"].get("move_speed", 0)) * 18.0
 		if player["sprinting"] and input_vector.length_squared() > 0.01:
 			speed = GameConfig.PLAYER_RUN_SPEED + int(player["upgrades"].get("move_speed", 0)) * 18.0
+		if player.upgrades.has("calm"):
+			speed *= 0.85
 		var old_position: Vector2 = player["pos"]
 		if input_vector.length_squared() > 0.001:
 			player["pos"] = _move_circle(
@@ -765,9 +871,12 @@ func _update_players(delta: float) -> void:
 				var radius := _walk_noise_radius(player)
 				var interval := GameConfig.WALK_NOISE_INTERVAL
 				if sprinting:
+					if player.upgrades.has("ghost_run"):
+						continue
 					radius = _run_noise_radius(player)
 					interval = GameConfig.RUN_NOISE_INTERVAL
-				_emit_noise(player["pos"], radius)
+				radius *= _noise_scale() * (0.45 if environment == "Downpour" else 1.0)
+				_emit_noise(player["pos"], radius, player.id)
 				var step_color := Color("#ffbd78") if sprinting else Color("#80cbdf")
 				_add_pulse_event(player["pos"], radius, 0.52, step_color)
 				var step: Dictionary = pulse_events.back()
@@ -789,6 +898,19 @@ func _update_enemies(delta: float) -> void:
 		if float(enemy["stun_until"]) > server_time:
 			continue
 
+		if enemy.sleeping:
+			continue
+		if enemy.kind == "Tracker":
+			for trace_index in range(trail.size() - 1, -1, -1):
+				var trace: Dictionary = trail[trace_index]
+				if trace.at <= enemy.last_trace:
+					break
+				if not players.has(trace.source) or _is_hidden(players[trace.source]):
+					continue
+				if enemy.pos.distance_to(trace.pos) <= trace.radius + 120.0:
+					_set_enemy_destination(enemy, trace.pos, trace.source)
+					enemy.last_trace = trace.at
+					break
 		var target: Vector2 = enemy["path_target"]
 		if target == Vector2.INF:
 			enemy["wander_timer"] = float(enemy["wander_timer"]) - delta
@@ -912,8 +1034,15 @@ func _activate_node(node_id: int, peer_id: int) -> void:
 	if not nodes.has(node_id):
 		return
 	var node: Dictionary = nodes[node_id]
+	if node.active or node.locked:
+		return
 	node["active"] = true
-	_emit_noise(node["pos"], GameConfig.NODE_ALERT_RADIUS)
+	if level % 3 == 0:
+		for next_node in nodes.values():
+			if not next_node.active:
+				next_node.locked = false
+				break
+	_emit_noise(node["pos"], GameConfig.NODE_ALERT_RADIUS * _noise_scale(), peer_id)
 	_add_pulse_event(node["pos"], 190.0, 1.0, Color("#ffcf6a"))
 	if peer_id >= 0:
 		var player: Dictionary = players.get(peer_id, {})
@@ -930,20 +1059,21 @@ func _rescue_player(peer_id: int, rescuer_id: int) -> void:
 	player["downed"] = false
 	player["waiting"] = false
 	player["down_timer"] = 0.0
-	player["health"] = maxf(GameConfig.PLAYER_MAX_HEALTH * 0.4, 40.0)
+	player["health"] = maxf(float(difficulty.hp) * 0.4, 40.0)
 	_add_pulse_event(player["pos"], 70.0, 0.55, Color("#66e0ff"))
-	_emit_noise(player["pos"], 170.0)
+	_emit_noise(player["pos"], 170.0 * _noise_scale(), rescuer_id)
 
 
 func _damage_player(player_id: int, amount: float) -> void:
 	if not players.has(player_id):
 		return
 	var player: Dictionary = players[player_id]
-	if player["downed"] or player["waiting"]:
+	if player["downed"] or player["waiting"] or _is_hidden(player):
 		return
 	player["health"] = maxf(float(player["health"]) - amount, 0.0)
 	_add_pulse_event(player["pos"], 58.0, 0.35, Color("#ff526d"))
 	if float(player["health"]) <= 0.0:
+		player["breath"] = {}
 		player["downed"] = true
 		player["down_timer"] = GameConfig.DOWNED_RESCUE_TIME
 		player["input_move"] = Vector2.ZERO
@@ -971,7 +1101,7 @@ func _begin_extraction() -> void:
 		if player["waiting"] or player["downed"]:
 			player["waiting"] = false
 			player["downed"] = false
-			player["health"] = GameConfig.PLAYER_MAX_HEALTH * 0.5
+			player["health"] = float(difficulty.hp) * 0.5
 			player["down_timer"] = 0.0
 	_add_pulse_event(extraction_position, GameConfig.EXTRACTION_RADIUS, 1.6, Color("#ffffff"))
 
@@ -1021,10 +1151,22 @@ func _generate_upgrade_offers() -> void:
 			var upgrade: Dictionary = upgrade_value
 			var upgrade_id: String = upgrade["id"]
 			var owned := int(player["upgrades"].get(upgrade_id, 0))
+			if upgrade.tag == "Trade-off" and owned > 0:
+				continue
+			if player.upgrades.has("ghost_run") and (upgrade.tag == "Sonar" or upgrade_id == "long_echo"):
+				continue
+			if upgrade_id == "ghost_run" and player.upgrades.has("long_echo"):
+				continue
 			if upgrade_id in ["decoy", "sound_wall", "silence_field", "echo_mine"] and owned > 0:
 				continue
 			filtered.append(upgrade)
 		_shuffle_array(filtered)
+		# Automatic selection uses the first offer. Keep trade-offs opt-in.
+		for option in filtered:
+			if option.tag != "Trade-off":
+				filtered.erase(option)
+				filtered.push_front(option)
+				break
 		var offers: Array = []
 		for index in range(mini(3, filtered.size())):
 			offers.append(filtered[index]["id"])
@@ -1109,10 +1251,10 @@ func _advance_level() -> void:
 		if player["waiting"] or player["downed"]:
 			player["waiting"] = false
 			player["downed"] = false
-			player["health"] = GameConfig.PLAYER_MAX_HEALTH
+			player["health"] = float(difficulty.hp)
 			player["down_timer"] = 0.0
 		else:
-			player["health"] = GameConfig.PLAYER_MAX_HEALTH
+			player["health"] = float(difficulty.hp)
 		player["silence_until"] = 0.0
 	_begin_level()
 
@@ -1175,7 +1317,7 @@ func _closest_attackable_player(position: Vector2) -> int:
 	var best_distance := INF
 	for player_key in players.keys():
 		var player: Dictionary = players[player_key]
-		if player["downed"] or player["waiting"]:
+		if player["downed"] or player["waiting"] or _is_hidden(player):
 			continue
 		var distance := position.distance_to(player["pos"])
 		if distance <= GameConfig.PLAYER_RADIUS + GameConfig.ENEMY_RADIUS + 5.0 and distance < best_distance:
@@ -1210,15 +1352,24 @@ func _ray_blocked_before(
 	return false
 
 
-func _emit_noise(origin: Vector2, radius: float) -> void:
+func _noise_scale() -> float:
+	return float(difficulty.noise) * (1.5 if environment == "Absolute Silence" else 1.0)
+
+
+func _emit_noise(origin: Vector2, radius: float, source: int = -1) -> void:
+	if players.has(source) and _is_hidden(players[source]):
+		return
+	if players.has(source):
+		trail.append({"pos": origin, "source": source, "at": server_time, "expires": server_time + 4.0, "radius": radius})
 	for enemy_value in enemies.values():
 		var enemy: Dictionary = enemy_value
 		if not enemy["alive"]:
 			continue
 		if enemy["pos"].distance_to(origin) <= radius:
-			enemy["path_target"] = origin
-			enemy["path"] = PackedVector2Array()
-			enemy["repath_timer"] = 0.0
+			if enemy.sleeping and radius < 200.0:
+				continue
+			enemy.sleeping = false
+			_set_enemy_destination(enemy, origin, source)
 
 
 func _update_pending_sonar_alerts() -> void:
@@ -1236,10 +1387,11 @@ func _update_pending_sonar_alerts() -> void:
 		var enemy: Dictionary = enemies[enemy_id]
 		if not enemy["alive"]:
 			continue
-		enemy["path_target"] = alert["origin"]
-		enemy["path"] = PackedVector2Array()
-		enemy["path_index"] = 0
-		enemy["repath_timer"] = 0.0
+		if enemy.sleeping:
+			continue
+		var source: int = alert["source"]
+		if players.has(source) and not _is_hidden(players[source]):
+			_set_enemy_destination(enemy, alert["origin"], source)
 	pending_sonar_alerts = remaining_alerts
 
 
@@ -1253,7 +1405,8 @@ func _has_sound_line_of_sight(origin: Vector2, target: Vector2) -> bool:
 	return true
 
 
-func _set_enemy_destination(enemy: Dictionary, target: Vector2) -> void:
+func _set_enemy_destination(enemy: Dictionary, target: Vector2, source: int = -1) -> void:
+	enemy["noise_source"] = source
 	enemy["path_target"] = target
 	enemy["path"] = PackedVector2Array()
 	enemy["path_index"] = 0
@@ -1292,6 +1445,7 @@ func _spawn_enemy() -> void:
 	next_enemy_id += 1
 	enemies[enemy_id] = {
 		"id": enemy_id,
+		"kind": {4: "Tracker", 5: "Devourer", 6: "Sleeper"}.get(enemy_id, "Hunter"),
 		"pos": Vector2.ZERO,
 		"health": GameConfig.ENEMY_HEALTH,
 		"alive": true,
@@ -1309,6 +1463,9 @@ func _spawn_enemy() -> void:
 
 func _respawn_enemy(enemy: Dictionary) -> void:
 	var spawn_point := _random_enemy_spawn_point()
+	enemy.sleeping = enemy.kind == "Sleeper"
+	enemy.noise_source = -1
+	enemy.last_trace = server_time
 	enemy["pos"] = spawn_point
 	enemy["health"] = GameConfig.ENEMY_HEALTH
 	enemy["alive"] = true
@@ -1400,6 +1557,20 @@ func _add_room(room_coord: Vector2i, template: int) -> void:
 		"template": template,
 	}
 	_rebuild_map_geometry()
+	# Keep the four approaches connected before this room becomes part of a route.
+	var layout: Array = rooms[room_coord].furniture
+	var center := _room_rect(room_coord).get_center()
+	while not layout.is_empty() and not _approaches_connected(center):
+		layout.pop_back()
+		_rebuild_map_geometry()
+
+
+func _approaches_connected(center: Vector2) -> bool:
+	var half := GameConfig.TILE_SIZE * 0.5 - Vector2.ONE * 60.0
+	for side in [Vector2.UP, Vector2.DOWN, Vector2.LEFT, Vector2.RIGHT]:
+		if _find_nav_path(center, center + side * half).is_empty():
+			return false
+	return true
 
 
 func _room_rect(room_coord: Vector2i) -> Rect2:
@@ -1466,7 +1637,7 @@ func _build_room_walls(coord: Vector2i, template: int) -> void:
 			Vector2(center_x, y1),
 			"horizontal",
 			GameConfig.DOOR_WIDTH,
-			Vector2.UP
+			Vector2.DOWN
 		)
 	else:
 		_add_segment(Vector2(x0, y1), Vector2(x1, y1))
@@ -1485,7 +1656,7 @@ func _build_room_walls(coord: Vector2i, template: int) -> void:
 			Vector2(x1, center_y),
 			"vertical",
 			GameConfig.DOOR_WIDTH,
-			Vector2.LEFT
+			Vector2.RIGHT
 		)
 	else:
 		_add_segment(Vector2(x1, y0), Vector2(x1, y1))
@@ -1878,20 +2049,33 @@ func _rebuild_navigation() -> void:
 	nav.update()
 	nav.fill_solid_region(nav_region, true)
 
-	var all_walls := _all_wall_segments()
-	for y in range(nav_region.position.y, nav_region.end.y):
-		for x in range(nav_region.position.x, nav_region.end.x):
-			var cell := Vector2i(x, y)
-			var point := Vector2(cell) * nav_cell_size + Vector2.ONE * nav_cell_size * 0.5
-			if not _point_inside_any_room(point):
-				continue
-			var solid := false
-			for wall in all_walls:
+	# Rasterize floor and wall bounds separately to avoid testing every wall at every cell.
+	for coord in rooms:
+		_mark_floor(_room_rect(coord).grow(-GameConfig.ROOM_MARGIN))
+	for corridor in corridors:
+		_mark_floor(corridor)
+	var clearance := GameConfig.PLAYER_RADIUS + 1.0
+	for wall in _all_wall_segments():
+		var bounds := Rect2(wall[0], wall[1] - wall[0]).abs().grow(clearance)
+		var cells := _cell_bounds(bounds)
+		for y in range(cells.position.y, cells.end.y):
+			for x in range(cells.position.x, cells.end.x):
+				var point := Vector2(x + 0.5, y + 0.5) * nav_cell_size
 				var nearest := Geometry2D.get_closest_point_to_segment(point, wall[0], wall[1])
-				if nearest.distance_to(point) < GameConfig.WALL_COLLISION_RADIUS + 4.0:
-					solid = true
-					break
-			nav.set_point_solid(cell, solid)
+				if nearest.distance_to(point) < clearance:
+					nav.set_point_solid(Vector2i(x, y), true)
+
+
+func _cell_bounds(rect: Rect2) -> Rect2i:
+	var first := Vector2i((rect.position / nav_cell_size - Vector2.ONE * 0.5).ceil())
+	var last := Vector2i((rect.end / nav_cell_size - Vector2.ONE * 0.5).ceil())
+	return Rect2i(first, last - first).intersection(nav_region)
+
+
+func _mark_floor(rect: Rect2) -> void:
+	var cells := _cell_bounds(rect)
+	if cells.has_area():
+		nav.fill_solid_region(cells, false)
 
 
 func _find_nav_path(from: Vector2, to: Vector2) -> PackedVector2Array:
